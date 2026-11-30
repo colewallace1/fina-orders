@@ -77,7 +77,7 @@ weeks of cover at each store. [All columns](docs/data-files.md#files-plan-writes
 ## How it decides
 
 ```mermaid
-flowchart LR
+flowchart TB
     square[("Square")] -- "pull (read-only)" --> data["Sales, stock,<br/>stock history, catalog"]
     terms["Your vendor terms<br/>items.csv, vendors.csv"] --> plan
     data --> plan
