@@ -12,6 +12,10 @@ First public version.
   last case, and checks vendor minimums. Writes `suggested_orders.csv` and
   `forecast.csv`.
 - Vendor terms by Square id, SKU or barcode; unmatched rows listed.
+- When Square refuses a read, `pull` names the missing permission
+  (`MERCHANT_PROFILE_READ`, `ITEMS_READ`, `INVENTORY_READ`, `ORDERS_READ`);
+  the setup guide lists what each one is for, and recommends `VENDOR_READ`
+  so vendor names are filled in.
 - Location roles: `store`, `warehouse`, `ignore`.
 - Forecast and sizing shared byte-for-byte with fina's planner (fina commit
   2112205a).

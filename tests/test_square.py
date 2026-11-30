@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -125,6 +126,37 @@ def test_missing_vendor_scope_leaves_names_blank(fake_square, tmp_path):
     assert any("VENDOR_READ" in note for note in summary["notes"])
     assert {row["square_vendor_name"] for row in read(tmp_path / "catalog.csv")} == {""}
     assert read(tmp_path / "vendors.csv") == []
+
+
+@pytest.mark.parametrize("path, permission", [
+    ("/v2/locations", "MERCHANT_PROFILE_READ"),
+    ("/v2/catalog/search", "ITEMS_READ"),
+    ("/v2/inventory/counts/batch-retrieve", "INVENTORY_READ"),
+    ("/v2/inventory/changes/batch-retrieve", "INVENTORY_READ"),
+    ("/v2/orders/search", "ORDERS_READ"),
+])
+def test_a_refused_read_names_the_missing_permission(fake_square, tmp_path, path, permission):
+    fake_square.refuse[path] = 403
+    with pytest.raises(square.SquareError) as caught:
+        pull(fake_square, tmp_path)
+    assert permission in str(caught.value) and TOKEN not in str(caught.value)
+    assert not list(tmp_path.rglob("*.csv"))
+
+
+def test_a_rejected_token_says_so(fake_square, tmp_path):
+    fake_square.refuse["/v2/locations"] = 401
+    with pytest.raises(square.SquareError) as caught:
+        pull(fake_square, tmp_path)
+    assert "did not accept the token" in str(caught.value) and TOKEN not in str(caught.value)
+
+
+def test_every_square_call_has_a_documented_permission(fake_square, tmp_path):
+    pull(fake_square, tmp_path)
+    called = {r["path"] for r in fake_square.requests}
+    assert called == set(square.PERMISSIONS)
+    doc = (Path(__file__).parents[1] / "docs" / "square-setup.md").read_text(encoding="utf-8")
+    for permission in set(square.PERMISSIONS.values()):
+        assert permission in doc
 
 
 def test_category_levels_walks_to_the_root():

@@ -86,7 +86,8 @@ fina-orders pull --out data/
 
 If it fails, use the troubleshooting table in `docs/square-setup.md`. A 401
 means the token is wrong or from the sandbox; a 403 means an OAuth token lacks
-a scope. Never print request headers while debugging.
+a permission, and the message names which one (the full list is in
+`docs/square-setup.md`, "What it needs access to"). Never print request headers while debugging.
 
 ## Step 5: locations
 

@@ -81,12 +81,16 @@ class FakeSquare:
         self.requests: list[dict] = []
         self.fail_orders_with_429 = 0
         self.vendor_status = 200
+        self.refuse: dict[str, int] = {}  # path -> HTTP status, as if the token may not read it
         self.orders = default_orders()
         self.changes = default_changes()
 
     def handle(self, method: str, path: str, headers: dict, body: dict | None):
         self.requests.append({"method": method, "path": path, "headers": headers, "body": body})
         cursor = (body or {}).get("cursor")
+        if path in self.refuse:
+            code = "INSUFFICIENT_SCOPES" if self.refuse[path] == 403 else "UNAUTHORIZED"
+            return self.refuse[path], {"errors": [{"code": code, "detail": "refused"}]}
         if path == "/v2/locations":
             return 200, {"locations": [
                 {"id": "L1", "name": "Mission", "timezone": "America/Los_Angeles", "status": "ACTIVE"},

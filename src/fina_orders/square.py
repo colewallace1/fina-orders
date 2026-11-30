@@ -25,6 +25,16 @@ SKIPPED_LINE_TYPES = {"CUSTOM_AMOUNT", "GIFT_CARD"}
 # Square documents TRANSFER as not accepted in this filter; transfer bodies that
 # come back anyway are still read.
 CHANGE_TYPES = ("PHYSICAL_COUNT", "ADJUSTMENT")
+# The Square permission each call needs (docs/square-setup.md lists them). A
+# personal access token has all of them; an OAuth token has what was granted.
+PERMISSIONS = {
+    "/v2/locations": "MERCHANT_PROFILE_READ",
+    "/v2/catalog/search": "ITEMS_READ",
+    "/v2/inventory/counts/batch-retrieve": "INVENTORY_READ",
+    "/v2/inventory/changes/batch-retrieve": "INVENTORY_READ",
+    "/v2/orders/search": "ORDERS_READ",
+    "/v2/vendors/bulk-retrieve": "VENDOR_READ",
+}
 
 # (method, url, headers, body, timeout) -> (status, headers, body)
 Transport = Callable[[str, str, Mapping[str, str], bytes | None, float], tuple[int, Mapping[str, str], bytes]]
@@ -101,7 +111,14 @@ class SquareClient:
                 codes = ", ".join(
                     f"{e.get('code')}: {e.get('detail')}" for e in errors if isinstance(e, Mapping)
                 ) or "no error detail"
-                raise SquareError(f"Square {method} {path} failed (HTTP {status}): {codes}", status)
+                hint = ""
+                if status == 403 and path in PERMISSIONS:
+                    hint = (f". This token is not allowed to read this: it needs Square's "
+                            f"{PERMISSIONS[path]} permission (see docs/square-setup.md)")
+                elif status == 401:
+                    hint = (". Square did not accept the token: it is wrong, expired or revoked, "
+                            "or a sandbox token used against production (see docs/square-setup.md)")
+                raise SquareError(f"Square {method} {path} failed (HTTP {status}): {codes}{hint}", status)
             return parsed
         raise AssertionError("unreachable")
 
@@ -448,7 +465,8 @@ def pull(client: SquareClient, out_dir: Path, *, days: int = 168, now: datetime 
     if vendor_ids:
         names = client.vendor_names(sorted(set(vendor_ids.values())))
         if names is None:
-            notes.append("vendor names not read (token lacks VENDOR_READ); fill vendor in items.csv")
+            notes.append("vendor names not read (token lacks VENDOR_READ); add that permission and "
+                         "pull again, or fill vendor in items.csv")
         else:
             for row in catalog:
                 vendor_id = vendor_ids.get(row["variation_id"])

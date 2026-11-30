@@ -49,8 +49,9 @@ Suggested orders as of 2026-11-08 (one order per vendor to the warehouse, Wareho
 ## Use it with your Square account
 
 1. **Get a token** from the Square Developer Console and put it in your
-   terminal's environment: `export SQUARE_ACCESS_TOKEN='...'`.
-   [Step by step, and what the token can do](docs/square-setup.md).
+   terminal's environment: `export SQUARE_ACCESS_TOKEN='...'`. It needs to
+   read five things: locations, items, inventory, orders and vendors.
+   [Step by step, and the exact permissions](docs/square-setup.md).
 2. **Pull** your data: `fina-orders pull --out data/`. Run it while the stores
    are closed.
 3. **Set location roles** in `data/locations.csv`: `store`, `warehouse` (the one
