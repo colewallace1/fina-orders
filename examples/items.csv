@@ -1,0 +1,10 @@
+variation_id,sku,name,vendor,unit_cost,case_pack,gtin
+V1,COF-1,House Coffee Beans 1 lb,Ridgeline Roasters,8.25,6,
+V2,OAT-1,Oat Milk 32 oz,Valley Dairy,2.10,12,
+V3,MUG-1,Logo Mug,,6.00,,
+V4,TEA-1,Earl Grey Tea,Ridgeline Roasters,,,
+,grn-1,Maple Granola 12 oz,Valley Dairy,4.40,6,
+,,Paper Cups 50 ct,Paper Goods Co,2.75,10,12345678905
+V7,DEC-1,Decaf Beans 1 lb,Ridgeline Roasters,9.00,6,
+V8,CBC-1,Cold Brew Concentrate 32 oz,Ridgeline Roasters,4.95,12,
+,SYR-9,Vanilla Syrup,Ridgeline Roasters,3.10,6,

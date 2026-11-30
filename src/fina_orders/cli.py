@@ -1,0 +1,232 @@
+"""Command line: `fina-orders pull` (Square -> CSVs) and `fina-orders plan` (CSVs -> orders)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Sequence
+
+from . import __version__, data, planner, square
+
+ORDER_FIELDS = (
+    "vendor", "location", "cart_status", "cart_total", "cart_minimum", "cart_gap",
+    "variation_id", "sku", "name", "on_hand", "expected_units", "target_units",
+    "service_level", "horizon_days", "exact_units", "order_units", "case_pack", "order_cases",
+    "unit_cost", "line_cost", "cost_test", "flags",
+)
+FORECAST_FIELDS = ("variation_id", "location", "expected_units_per_week", "on_hand",
+                   "weeks_of_cover", "days_of_history", "service_level")
+NO_STOCK_HISTORY_NOTE = ("No stock_history.csv: out-of-stock days count as zero demand, so items that "
+                         "often run out will be under-ordered.")
+
+
+def _days(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be zero or more days")
+    return value
+
+
+def _transfer_days(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        # A same-day move can never reach a shelf in fina's day-by-day sizing.
+        raise argparse.ArgumentTypeError("must be at least 1 day")
+    return value
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="fina-orders", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    commands = parser.add_subparsers(dest="command", required=True)
+    pull = commands.add_parser("pull", help="read sales, stock and catalog from Square into CSVs "
+                                            "(token from the SQUARE_ACCESS_TOKEN environment variable)")
+    pull.add_argument("--out", type=Path, default=Path("data"), help="folder to write (default: data)")
+    pull.add_argument("--days", type=int, default=168, help="days of sales history (default: 168)")
+    plan = commands.add_parser("plan", help="size purchase orders from the CSVs in --data")
+    plan.add_argument("--data", type=Path, default=Path("data"), help="folder with the CSVs (default: data)")
+    plan.add_argument("--as-of", type=date.fromisoformat, default=None,
+                      help="plan as of this date, YYYY-MM-DD (default: latest date in sales.csv)")
+    plan.add_argument("--warehouse", default=None, metavar="LOCATION_ID",
+                      help="order everything to this location and supply the stores from it "
+                           "(overrides the role column in locations.csv)")
+    plan.add_argument("--per-store", action="store_true",
+                      help="one order per store even if locations.csv marks a warehouse")
+    plan.add_argument("--receiving-days", type=_days, default=planner.DEFAULT_RECEIVING_DAYS,
+                      help="days to put a delivery away (default: 1)")
+    plan.add_argument("--transfer-days", type=_transfer_days, default=planner.DEFAULT_TRANSFER_DAYS,
+                      help="days from the warehouse to a store shelf (default: 3)")
+    plan.add_argument("--carrying-rate", type=float, default=planner.DEFAULT_CARRYING_RATE,
+                      help="yearly cost of holding stock, as a share of its cost (default: 0.20)")
+    plan.add_argument("--out", type=Path, default=Path("suggested_orders.csv"),
+                      help="orders file to write (default: suggested_orders.csv); forecast.csv goes next to it")
+    return parser
+
+
+def run_pull(args: argparse.Namespace) -> int:
+    token = os.environ.get("SQUARE_ACCESS_TOKEN", "").strip()
+    if not token:
+        print("Set SQUARE_ACCESS_TOKEN to a read-only Square access token first.", file=sys.stderr)
+        return 2
+    client = square.SquareClient(token, base_url=os.environ.get("SQUARE_BASE_URL") or None)
+    summary = square.pull(client, args.out, days=args.days)
+    print(f"Wrote {', '.join(summary['written'])} to {args.out}")
+    print(f"  {summary['locations']} locations, {summary['variations']} variations, "
+          f"{summary['orders']} completed orders -> {summary['sales_rows']} daily sales rows, "
+          f"{summary['stock_rows']} stock counts, {summary['stock_history_rows']} daily stock readings")
+    for note in summary["notes"]:
+        print(f"  note: {note}")
+    if "items.csv" in summary["written"] or "vendors.csv" in summary["written"]:
+        print("Next: fill in vendor, unit_cost and case_pack in items.csv and the terms in vendors.csv,"
+              " then run `fina-orders plan`.")
+    return 0
+
+
+def _number(value: float | None, places: int = 2) -> str:
+    if value is None:
+        return ""
+    return data.decimal_text(round(value, places))
+
+
+def order_rows(result: planner.Plan, names: dict[str, str]):
+    for cart in result.carts:
+        for line in cart.lines:
+            yield {
+                "vendor": cart.vendor,
+                "location": names.get(cart.location, cart.location),
+                "cart_status": cart.status,
+                "cart_total": data.dollars(cart.total_cents),
+                "cart_minimum": cart.minimum,
+                "cart_gap": cart.gap,
+                "variation_id": line.variation_id,
+                "sku": line.sku,
+                "name": line.name,
+                "on_hand": _number(line.on_hand, 3),
+                "expected_units": _number(line.expected_units),
+                "target_units": line.target_units,
+                "service_level": f"{line.service_level:.2f}",
+                "horizon_days": line.horizon_days,
+                "exact_units": "" if line.exact_units is None else line.exact_units,
+                "order_units": line.order_units,
+                "case_pack": line.case_pack or "",
+                "order_cases": "" if line.order_cases is None else line.order_cases,
+                "unit_cost": data.dollars(line.unit_cost_cents),
+                "line_cost": data.dollars(line.line_cost_cents),
+                "cost_test": line.cost_test,
+                "flags": ";".join(line.flags),
+            }
+
+
+def forecast_rows(result: planner.Plan, names: dict[str, str]):
+    for row in result.forecasts:
+        yield {
+            "variation_id": row.variation_id,
+            "location": names.get(row.location_id, row.location_id),
+            "expected_units_per_week": _number(row.expected_per_week),
+            "on_hand": _number(row.on_hand, 3),
+            "weeks_of_cover": _number(row.weeks_of_cover, 1),
+            "days_of_history": row.history_days,
+            "service_level": "" if row.service_level is None else f"{row.service_level:.2f}",
+        }
+
+
+def summary_lines(result: planner.Plan, names: dict[str, str], unmatched: int = 0) -> list[str]:
+    if result.warehouse is None:
+        mode = "one order per vendor per store"
+    else:
+        mode = f"one order per vendor to the warehouse, {names.get(result.warehouse, result.warehouse)}"
+    lines = [f"Suggested orders as of {result.as_of.isoformat()} ({mode})", ""]
+    if not result.carts and not result.not_sized:
+        lines.append("  Nothing to order: stock covers every forecast item.")
+    totals: dict[str, int] = {}
+    for cart in result.carts:
+        where = names.get(cart.location, cart.location)
+        detail = f" (short {cart.gap} of {cart.minimum})" if cart.status == "below_minimum" else ""
+        lines.append(f"  {cart.vendor:<24} {where:<18} {len(cart.lines):>3} items  "
+                     f"${data.dollars(cart.total_cents):>10}  {cart.status}{detail}")
+        totals[cart.status] = totals.get(cart.status, 0) + cart.total_cents
+    all_lines = [line for cart in result.carts for line in cart.lines]
+    lines += [
+        "",
+        f"  Ready to place:       ${data.dollars(totals.get('ready', 0))}",
+        f"  Below vendor minimum: ${data.dollars(totals.get('below_minimum', 0))}",
+        f"  Lines with no vendor:    {sum(1 for line in all_lines if line.vendor == planner.NO_VENDOR)}",
+        f"  Lines with no unit cost: {sum(1 for line in all_lines if line.unit_cost_cents is None)}"
+        " (left out of dollar totals)",
+        f"  Items not in items.csv and not sold in the last 168 days (not ordered): {len(result.no_history)}",
+    ]
+    if result.deferred:
+        lines.append(f"  Cases held back by the cost test (cheaper to wait): {len(result.deferred)}")
+    if result.not_sized:
+        lines.append(f"  Items the sizing could not settle (not ordered): {len(result.not_sized)}")
+        lines += [f"    {variation} at {names.get(location, location)}: {reason}"
+                  for variation, location, reason in result.not_sized[:5]]
+    if unmatched:
+        lines.append(f"  {unmatched} items.csv rows matched no catalog SKU or barcode "
+                     "(listed in unmatched_items.csv)")
+    return lines
+
+
+def run_plan(args: argparse.Namespace) -> int:
+    folder: Path = args.data
+    sales = data.read_sales(folder / "sales.csv")
+    stock = data.read_stock(folder / "stock.csv") if (folder / "stock.csv").exists() else {}
+    catalog = data.read_catalog(folder / "catalog.csv")
+    items, unmatched = data.match_items(data.read_item_rows(folder / "items.csv"), catalog)
+    vendors = data.read_vendors(folder / "vendors.csv") if (folder / "vendors.csv").exists() else {}
+    names, roles = data.read_locations(folder / "locations.csv")
+    ignored = {location for location, role in roles.items() if role == "ignore"}
+    if ignored:
+        # Locations marked "ignore" (a gift-basket counter, an event pop-up) play
+        # no part: their sales, stock and stock history are dropped here.
+        sales = [sale for sale in sales if sale.location_id not in ignored]
+        stock = {key: units for key, units in stock.items() if key[1] not in ignored}
+    if args.per_store and args.warehouse:
+        raise data.DataError("--per-store and --warehouse cannot be used together")
+    warehouse = args.warehouse
+    if warehouse is None and not args.per_store:
+        marked = sorted(location for location, role in roles.items() if role == "warehouse")
+        if len(marked) > 1:
+            raise data.DataError(f"locations.csv marks more than one warehouse: {', '.join(marked)}; "
+                                 "keep one, or pick one with --warehouse")
+        warehouse = marked[0] if marked else None
+    history_path = folder / "stock_history.csv"
+    stock_history = data.read_stock_history(history_path) if history_path.exists() else None
+    if stock_history is not None and ignored:
+        stock_history = {key: units for key, units in stock_history.items() if key[1] not in ignored}
+    if stock_history is None:
+        print(NO_STOCK_HISTORY_NOTE)
+    result = planner.plan(sales, stock, catalog, items, vendors, as_of=args.as_of, warehouse=warehouse,
+                          stock_history=stock_history, carrying_rate=args.carrying_rate,
+                          receiving_days=args.receiving_days, transfer_days=args.transfer_days)
+    data.write_csv(args.out, ORDER_FIELDS, order_rows(result, names))
+    forecast_path = args.out.with_name("forecast.csv")
+    data.write_csv(forecast_path, FORECAST_FIELDS, forecast_rows(result, names))
+    written = [str(args.out), str(forecast_path)]
+    if unmatched:
+        unmatched_path = args.out.with_name("unmatched_items.csv")
+        data.write_csv(unmatched_path, data.UNMATCHED_FIELDS, (
+            {"variation_id": row.variation_id, "sku": row.sku, "name": row.name, "vendor": row.vendor,
+             "unit_cost": data.dollars(row.unit_cost_cents), "case_pack": row.case_pack, "gtin": row.gtin}
+            for row in unmatched))
+        written.append(str(unmatched_path))
+    for line in summary_lines(result, names, len(unmatched)):
+        print(line)
+    print(f"\nWrote {', '.join(written)}")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        return run_pull(args) if args.command == "pull" else run_plan(args)
+    except (data.DataError, square.SquareError, ValueError) as exc:
+        print(f"fina-orders: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

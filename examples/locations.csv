@@ -1,0 +1,4 @@
+location_id,name,timezone,role
+L1,Downtown,America/Los_Angeles,store
+L2,Uptown,America/Los_Angeles,store
+WH,Warehouse,America/Los_Angeles,warehouse
