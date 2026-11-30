@@ -27,10 +27,10 @@ def test_model_constants_are_pinned():
 
 
 def test_copy_carries_provenance_header_then_the_verbatim_source():
-    lines = MODULE.read_text().splitlines(keepends=True)
-    assert lines[0].startswith("# Shared with the fina buying planner (src/fina_coach/demand_forecast.py")
-    assert lines[1].startswith("# Kept byte-identical")
-    body = "".join(lines[3:]).encode()
+    lines = MODULE.read_bytes().splitlines(keepends=True)
+    assert lines[0].startswith(b"# Shared with the fina buying planner (src/fina_coach/demand_forecast.py")
+    assert lines[1].startswith(b"# Kept byte-identical")
+    body = b"".join(lines[3:])
     # sha256 of fina's src/fina_coach/demand_forecast.py at the commit in the header.
     assert hashlib.sha256(body).hexdigest() == SOURCE_SHA256
 
@@ -48,11 +48,11 @@ COPIED_SHA256 = {
 @pytest.mark.parametrize("name", sorted(COPIED_SHA256))
 def test_every_copied_module_is_verbatim(name):
     path = MODULE.with_name(f"{name}.py")
-    lines = path.read_text().splitlines(keepends=True)
-    assert lines[0].startswith(f"# Shared with the fina buying planner (src/fina_coach/{name}.py, fina commit ")
-    assert lines[1].startswith("# Kept byte-identical")
-    assert lines[2].startswith("# SPA-nnn and research paths")
-    assert hashlib.sha256("".join(lines[3:]).encode()).hexdigest() == COPIED_SHA256[name]
+    lines = path.read_bytes().splitlines(keepends=True)
+    assert lines[0].startswith(f"# Shared with the fina buying planner (src/fina_coach/{name}.py, fina commit ".encode())
+    assert lines[1].startswith(b"# Kept byte-identical")
+    assert lines[2].startswith(b"# SPA-nnn and research paths")
+    assert hashlib.sha256(b"".join(lines[3:])).hexdigest() == COPIED_SHA256[name]
 
 
 def test_compound_pmf_regression():
