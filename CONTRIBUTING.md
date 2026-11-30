@@ -11,8 +11,9 @@ pip install -e ".[test]"
 python -m pytest -q
 ```
 
-Python 3.11 or newer, standard library only at runtime. Please keep it that
-way: shop owners install this on ordinary laptops.
+Python 3.11 or newer, standard library only at runtime (plus `tzdata` on
+Windows, which has no system time zone data). Please keep it that way: shop
+owners install this on ordinary laptops.
 
 ## Layout
 

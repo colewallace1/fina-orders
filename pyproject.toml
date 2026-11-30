@@ -10,7 +10,8 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = []
+# Windows Python ships without time zone data; zoneinfo reads it from tzdata.
+dependencies = ["tzdata; sys_platform == 'win32'"]
 authors = [{ name = "fina-orders contributors" }]
 keywords = ["square", "retail", "inventory", "purchasing", "replenishment", "demand forecasting"]
 classifiers = [

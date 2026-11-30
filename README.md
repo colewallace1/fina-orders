@@ -11,7 +11,8 @@ out before the next delivery without tying up cash in stock that sits.
 - **Read-only.** It never places an order or changes anything in Square.
 - **Runs on your computer.** Your sales data and Square token never leave it;
   the only network calls go to Square.
-- **No dependencies.** Python 3.11+ and nothing else.
+- **No dependencies.** Python 3.11+ and nothing else (on Windows, pip also
+  adds Python's time zone data).
 - **The same math as a production planner.** The forecast and order sizing
   are shared, byte for byte, with [fina](#about)'s buying planner. On one
   retailer, given the same inputs, the two suggested orders about 1% apart in

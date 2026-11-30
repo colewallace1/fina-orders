@@ -1,0 +1,3 @@
+# Keep LF everywhere: the shared math files are hash-checked byte for byte.
+* text=auto eol=lf
+*.svg text eol=lf
