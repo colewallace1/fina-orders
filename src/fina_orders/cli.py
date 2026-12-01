@@ -38,6 +38,13 @@ def _transfer_days(text: str) -> int:
     return value
 
 
+def _workers(text: str) -> int:
+    value = int(text)
+    if not 1 <= value <= square.MAX_WORKERS:
+        raise argparse.ArgumentTypeError(f"must be from 1 to {square.MAX_WORKERS}")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fina-orders", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -46,6 +53,10 @@ def _parser() -> argparse.ArgumentParser:
                                             "(token from the SQUARE_ACCESS_TOKEN environment variable)")
     pull.add_argument("--out", type=Path, default=Path("data"), help="folder to write (default: data)")
     pull.add_argument("--days", type=int, default=168, help="days of sales history (default: 168)")
+    pull.add_argument("--workers", type=_workers, default=square.DEFAULT_WORKERS,
+                      help=f"weeks of stock changes and orders to read from Square at once, 1 to "
+                           f"{square.MAX_WORKERS} (default: {square.DEFAULT_WORKERS}); lower it if "
+                           "Square reports rate limiting")
     plan = commands.add_parser("plan", help="size purchase orders from the CSVs in --data")
     plan.add_argument("--data", type=Path, default=Path("data"), help="folder with the CSVs (default: data)")
     plan.add_argument("--as-of", type=date.fromisoformat, default=None,
@@ -66,13 +77,18 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _progress(message: str) -> None:
+    # Progress goes to stderr; stdout keeps only the summary below.
+    print(message, file=sys.stderr, flush=True)
+
+
 def run_pull(args: argparse.Namespace) -> int:
     token = os.environ.get("SQUARE_ACCESS_TOKEN", "").strip()
     if not token:
         print("Set SQUARE_ACCESS_TOKEN to a read-only Square access token first.", file=sys.stderr)
         return 2
     client = square.SquareClient(token, base_url=os.environ.get("SQUARE_BASE_URL") or None)
-    summary = square.pull(client, args.out, days=args.days)
+    summary = square.pull(client, args.out, days=args.days, workers=args.workers, progress=_progress)
     print(f"Wrote {', '.join(summary['written'])} to {args.out}")
     print(f"  {summary['locations']} locations, {summary['variations']} variations, "
           f"{summary['orders']} completed orders -> {summary['sales_rows']} daily sales rows, "

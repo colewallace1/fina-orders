@@ -124,6 +124,29 @@ def test_pull_writes_files_and_keeps_existing_items(fake_square, tmp_path, monke
     assert all(TOKEN not in path.read_text() for path in out.iterdir())
 
 
+def test_pull_prints_progress_to_stderr_and_the_summary_to_stdout(fake_square, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SQUARE_ACCESS_TOKEN", TOKEN)
+    monkeypatch.setenv("SQUARE_BASE_URL", fake_square.base_url)
+    out = tmp_path / "data"
+    assert cli.main(["pull", "--out", str(out), "--workers", "2"]) == 0
+    printed = capsys.readouterr()
+    assert printed.out.startswith(f"Wrote locations.csv, catalog.csv, sales.csv, stock.csv, "
+                                  f"stock_history.csv, items.csv, vendors.csv to {out}\n")
+    assert "Reading" not in printed.out and "weeks" not in printed.out
+    for phase in ("Reading locations", "Reading stock changes", "Reading current stock counts",
+                  "Reading completed orders", "Writing files"):
+        assert phase in printed.err, phase
+    assert TOKEN not in printed.out + printed.err
+
+
+@pytest.mark.parametrize("workers", ["0", "17"])
+def test_pull_workers_must_be_1_to_16(workers, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["pull", "--out", str(tmp_path), "--workers", workers])
+    assert "--workers" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_pull_without_token_refuses(monkeypatch, tmp_path, capsys):
     monkeypatch.delenv("SQUARE_ACCESS_TOKEN", raising=False)
     assert cli.main(["pull", "--out", str(tmp_path)]) == 2

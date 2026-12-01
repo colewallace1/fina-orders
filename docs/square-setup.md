@@ -96,9 +96,20 @@ To try Square's sandbox instead, also set
 fina-orders pull --out data/
 ```
 
-How long it takes depends on how many items and sales you have. `--days` changes how much
-history it reads (168, the default, is what the forecast uses). Run it while the
-stores are closed.
+How long it takes depends on how many items and sales you have. Square sends
+stock changes (every sale, delivery and count) only 100 at a time, and `pull`
+reads the whole history each time, so for a busy shop it can take a long
+while: a shop with about 2,000 stock changes a day needs roughly 4,000
+requests to Square for 24 weeks of history. `pull` prints what it is doing as
+it goes, with a running count about every 10 seconds, so you can tell it is
+still working. `--days` changes how much history it reads (168, the default,
+is what the forecast uses). Run it while the stores are closed.
+
+To go faster, `pull` reads several weeks of stock changes and orders at once:
+six by default. `--workers` sets how many, from 1 (one week at a time) to 16.
+If Square reports rate limiting (`429`), run it again with a lower number, for
+example `fina-orders pull --out data/ --workers 2`. The result is the same
+whatever the number.
 
 Then open `data/locations.csv` and set each location's `role`: `store`,
 `warehouse` for the one location that receives vendor deliveries and supplies
@@ -126,6 +137,6 @@ For developers checking what the tool does. All are reads.
 | `Set SQUARE_ACCESS_TOKEN...` | The variable isn't set in this terminal. Run the `export` line again. |
 | `401` / `UNAUTHORIZED` | The token is wrong, revoked, or a sandbox token used against production. Copy it again from **Production**. |
 | `403` / "it needs Square's ... permission" | An OAuth token is missing the permission the message names. Approve the app again with [all five permissions](#what-it-needs-access-to). |
-| `429` | Square is rate limiting; `pull` retries with backoff. If it still fails, wait a minute and run it again. |
+| `429` | Square is rate limiting; `pull` waits and retries, up to 8 tries per request. If it still fails, wait a minute and run it again with a lower `--workers` (see [Pull](#pull)). |
 | "vendor names not read" | The token lacks `VENDOR_READ`. Add that permission and pull again, or fill the vendor column in `items.csv` yourself. |
 | "N item-store pairs had a Square physical count" | Stock history for those items starts at that count. See [known limits](how-it-works.md#known-limits). |

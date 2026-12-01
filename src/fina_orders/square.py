@@ -2,19 +2,26 @@
 
 Only GET/search endpoints are called. The access token is held in memory,
 sent in the Authorization header, and never logged or written.
+
+Stock changes and orders are read in 7-day slices, several at once. Each page
+is cut down to what the CSVs need as it arrives, so a busy shop's months of
+raw Square objects are never all held in memory.
 """
 
 from __future__ import annotations
 
 import json
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import data
@@ -35,6 +42,21 @@ PERMISSIONS = {
     "/v2/orders/search": "ORDERS_READ",
     "/v2/vendors/bulk-retrieve": "VENDOR_READ",
 }
+# A long pull should ride out a rate limit or a brief outage: 8 tries, waiting
+# 1, 2, 4, 8, 16, 30 and 30 seconds between them (longer if Square asks).
+MAX_ATTEMPTS = 8
+MAX_BACKOFF_SECONDS = 30.0
+# Stock changes and orders are read in slices this long, several at once.
+# Neighbouring slices overlap by a second, since Square does not say whether
+# its time bounds are inclusive; a change or order read twice is kept once.
+SLICE = timedelta(days=7)
+SLICE_OVERLAP = timedelta(seconds=1)
+DEFAULT_WORKERS = 6
+MAX_WORKERS = 16
+PROGRESS_SECONDS = 10.0  # at most one running progress line this often
+
+Progress = Callable[[str], None]
+T = TypeVar("T")
 
 # (method, url, headers, body, timeout) -> (status, headers, body)
 Transport = Callable[[str, str, Mapping[str, str], bytes | None, float], tuple[int, Mapping[str, str], bytes]]
@@ -58,7 +80,7 @@ def urllib_transport(method: str, url: str, headers: Mapping[str, str], body: by
 
 class SquareClient:
     def __init__(self, token: str, *, base_url: str | None = None, transport: Transport = urllib_transport,
-                 sleep: Callable[[float], None] = time.sleep, max_attempts: int = 5,
+                 sleep: Callable[[float], None] = time.sleep, max_attempts: int = MAX_ATTEMPTS,
                  timeout: float = 60.0) -> None:
         if not token:
             raise SquareError("SQUARE_ACCESS_TOKEN is not set")
@@ -72,6 +94,8 @@ class SquareClient:
     def __repr__(self) -> str:
         return f"SquareClient(base_url={self.base_url!r})"
 
+    # Safe to call from several threads at once: a request keeps all its state
+    # in local variables, and nothing on the client changes after __init__.
     def request(self, method: str, path: str, body: Mapping[str, object] | None = None) -> dict:
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {
@@ -90,7 +114,7 @@ class SquareClient:
                 if last:
                     raise SquareError(f"could not reach Square for {method} {path}: "
                                       f"{exc.__class__.__name__}") from None
-                self._sleep(min(16.0, 2.0 ** (attempt - 1)))
+                self._sleep(_backoff(attempt))
                 continue
             if (status == 429 or 500 <= status <= 599) and not last:
                 retry_after = {k.lower(): v for k, v in response_headers.items()}.get("retry-after")
@@ -98,7 +122,7 @@ class SquareClient:
                     delay = float(retry_after) if retry_after else 0.0
                 except ValueError:
                     delay = 0.0
-                self._sleep(max(delay, min(16.0, 2.0 ** (attempt - 1))))
+                self._sleep(max(delay, _backoff(attempt)))
                 continue
             try:
                 parsed = json.loads(raw or b"{}")
@@ -122,16 +146,19 @@ class SquareClient:
             return parsed
         raise AssertionError("unreachable")
 
-    def _paged(self, path: str, body: Mapping[str, object], key: str) -> list[dict]:
+    def _pages(self, path: str, body: Mapping[str, object], key: str) -> Iterator[list[dict]]:
+        """Each page's objects in turn, following the cursor."""
         body = dict(body)
-        results: list[dict] = []
         while True:
             response = self.request("POST", path, body)
-            results.extend(obj for obj in response.get(key) or [] if isinstance(obj, Mapping))
+            yield [obj for obj in response.get(key) or [] if isinstance(obj, Mapping)]
             cursor = str(response.get("cursor") or "").strip()
             if not cursor:
-                return results
+                return
             body["cursor"] = cursor
+
+    def _paged(self, path: str, body: Mapping[str, object], key: str) -> list[dict]:
+        return [obj for page in self._pages(path, body, key) for obj in page]
 
     def locations(self) -> list[dict]:
         return [loc for loc in self.request("GET", "/v2/locations").get("locations") or []
@@ -180,26 +207,42 @@ class SquareClient:
                     latest[key] = (stamp, quantity)
         return {key: value for key, (_, value) in latest.items()}
 
-    def inventory_changes(self, location_ids: Sequence[str], updated_after: str) -> list[dict]:
-        """Physical counts and adjustments at these locations since a time."""
-        changes = self._paged("/v2/inventory/changes/batch-retrieve", {
+    def inventory_changes(self, location_ids: Sequence[str], updated_after: str,
+                          updated_before: str | None = None,
+                          on_page: Callable[[int], None] | None = None) -> list[Change]:
+        """Physical counts and adjustments at these locations updated in a time
+        range (open-ended when ``updated_before`` is None), each cut down to what
+        ``stock_history`` needs as its page arrives, served-twice ones dropped."""
+        body: dict[str, object] = {
             "location_ids": list(location_ids),
             "types": list(CHANGE_TYPES),
             "updated_after": updated_after,
             "limit": 1000,
-        }, "changes")
-        # A change served twice across pages must be walked back only once.
-        unique: dict[str, dict] = {}
-        for change in changes:
-            body = next((change.get(k) for k in ("adjustment", "physical_count", "transfer")
-                         if isinstance(change.get(k), Mapping)), {})
-            unique.setdefault(str(body.get("id") or id(change)), change)
-        return list(unique.values())
+        }
+        if updated_before is not None:
+            body["updated_before"] = updated_before
+        changes: list[Change] = []
+        seen: set[str] = set()
+        for page in self._pages("/v2/inventory/changes/batch-retrieve", body, "changes"):
+            for change in page:
+                reduced = reduce_change(change)
+                if reduced.key and reduced.key in seen:
+                    continue  # a change served twice must be walked back only once
+                seen.add(reduced.key)
+                changes.append(reduced)
+            if on_page is not None:
+                on_page(len(page))
+        return changes
 
-    def completed_orders(self, location_ids: Sequence[str], start_at: str, end_at: str) -> list[dict]:
-        orders: dict[str, dict] = {}
+    def order_sales(self, location_ids: Sequence[str], start_at: str, end_at: str,
+                    zones: Mapping[str, ZoneInfo],
+                    on_page: Callable[[int], None] | None = None) -> list[tuple[str, OrderSales | None]]:
+        """(order id, its units by local day) for completed orders closed in a
+        time range, each cut down as its page arrives. Orders with no id are
+        dropped; an order with no close time keeps its id and no sales."""
+        found: list[tuple[str, OrderSales | None]] = []
         for chunk in _chunks(list(location_ids), 10):
-            found = self._paged("/v2/orders/search", {
+            for page in self._pages("/v2/orders/search", {
                 "location_ids": list(chunk),
                 "query": {
                     "filter": {
@@ -210,14 +253,18 @@ class SquareClient:
                 },
                 "limit": 1000,
                 "return_entries": False,
-            }, "orders")
-            for order in found:
-                if order.get("id"):
-                    orders[str(order["id"])] = order
-        return list(orders.values())
+            }, "orders"):
+                found += [(str(order["id"]), reduce_order(order, zones)) for order in page if order.get("id")]
+                if on_page is not None:
+                    on_page(len(page))
+        return found
 
 
 # ---------------------------------------------------------------- transforms
+
+def _backoff(attempt: int) -> float:
+    return min(MAX_BACKOFF_SECONDS, 2.0 ** (attempt - 1))
+
 
 def _chunks(values: Sequence[str], size: int) -> Iterable[Sequence[str]]:
     for start in range(0, len(values), size):
@@ -249,6 +296,10 @@ def _parse_time(text: object) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _whole_second(moment: datetime) -> datetime:
+    return moment.replace(microsecond=0)
 
 
 def _rfc3339(moment: datetime) -> str:
@@ -319,29 +370,52 @@ def _counted_lines(lines: object) -> Iterable[tuple[str, Decimal]]:
             yield str(line["catalog_object_id"]), quantity
 
 
-def daily_sales(orders: Sequence[Mapping], zones: Mapping[str, ZoneInfo],
-                keep: Callable[[str, date], bool]) -> list[dict]:
-    """Net units per location-local day: sold line items minus returned ones."""
-    totals: dict[tuple[date, str, str], Decimal] = defaultdict(Decimal)
-    for order in orders:
-        location = str(order.get("location_id") or "")
-        closed = _parse_time(order.get("closed_at") or order.get("created_at"))
-        if closed is None:
-            continue
-        day = closed.astimezone(zones.get(location, ZoneInfo("UTC"))).date()
-        if not keep(location, day):
-            continue
-        for variation, quantity in _counted_lines(order.get("line_items")):
-            totals[(day, location, variation)] += quantity
-        for returned in order.get("returns") or []:
-            if isinstance(returned, Mapping):
-                for variation, quantity in _counted_lines(returned.get("return_line_items")):
-                    totals[(day, location, variation)] -= abs(quantity)
+class OrderSales(NamedTuple):
+    """One order cut down to what sales.csv needs: where, which local day, and
+    signed units per variation (sold lines plus, returned lines minus)."""
+    location: str
+    day: date
+    lines: tuple[tuple[str, Decimal], ...]
+
+
+def reduce_order(order: Mapping, zones: Mapping[str, ZoneInfo]) -> OrderSales | None:
+    """None when the order has no close (or create) time."""
+    location = sys.intern(str(order.get("location_id") or ""))
+    closed = _parse_time(order.get("closed_at") or order.get("created_at"))
+    if closed is None:
+        return None
+    day = closed.astimezone(zones.get(location, ZoneInfo("UTC"))).date()
+    lines = [(sys.intern(variation), quantity) for variation, quantity in _counted_lines(order.get("line_items"))]
+    for returned in order.get("returns") or []:
+        if isinstance(returned, Mapping):
+            lines += [(sys.intern(variation), -abs(quantity))
+                      for variation, quantity in _counted_lines(returned.get("return_line_items"))]
+    return OrderSales(location, day, tuple(lines))
+
+
+def add_sales(totals: dict[tuple[date, str, str], Decimal], sale: OrderSales | None,
+              keep: Callable[[str, date], bool]) -> None:
+    if sale is None or not keep(sale.location, sale.day):
+        return
+    for variation, quantity in sale.lines:
+        totals[(sale.day, sale.location, variation)] += quantity
+
+
+def sales_rows(totals: Mapping[tuple[date, str, str], Decimal]) -> list[dict]:
     return [
         {"date": day.isoformat(), "location_id": location, "variation_id": variation,
          "units": data.decimal_text(units)}
         for (day, location, variation), units in sorted(totals.items()) if units != 0
     ]
+
+
+def daily_sales(orders: Sequence[Mapping], zones: Mapping[str, ZoneInfo],
+                keep: Callable[[str, date], bool]) -> list[dict]:
+    """Net units per location-local day: sold line items minus returned ones."""
+    totals: dict[tuple[date, str, str], Decimal] = defaultdict(Decimal)
+    for order in orders:
+        add_sales(totals, reduce_order(order, zones), keep)
+    return sales_rows(totals)
 
 
 def _change_events(change: Mapping) -> tuple[datetime | None, list[tuple[str, str, Decimal]], tuple[str, str] | None]:
@@ -381,7 +455,44 @@ def _change_events(change: Mapping) -> tuple[datetime | None, list[tuple[str, st
     return when, effects, None
 
 
-def stock_history(changes: Sequence[Mapping], counts: Mapping[tuple[str, str], Decimal],
+class Change(NamedTuple):
+    """One Square inventory change cut down to what ``stock_history`` needs."""
+    key: str              # the adjustment, count or transfer id ("" if none), to drop repeats
+    kind: str             # ADJUSTMENT, PHYSICAL_COUNT or TRANSFER
+    when: datetime | None
+    effects: tuple[tuple[str, str, Decimal], ...]  # signed IN_STOCK effects by (variation, location)
+    recount: tuple[str, str] | None                # the (variation, location) an IN_STOCK count sets
+    count_id: str         # a physical count's own id
+    links_count: str      # an adjustment's physical_count_id
+
+
+_KINDS = {"ADJUSTMENT": "ADJUSTMENT", "PHYSICAL_COUNT": "PHYSICAL_COUNT", "TRANSFER": "TRANSFER"}
+
+
+def _pair(variation: str, location: str) -> tuple[str, str]:
+    return sys.intern(variation), sys.intern(location)
+
+
+def reduce_change(change: Mapping) -> Change:
+    kind = str(change.get("type") or "")
+    body = next((change.get(k) for k in ("adjustment", "physical_count", "transfer")
+                 if isinstance(change.get(k), Mapping)), {})
+    when, effects, recount = _change_events(change)
+    count = change.get("physical_count") if kind == "PHYSICAL_COUNT" else None
+    adjustment = change.get("adjustment") if kind == "ADJUSTMENT" else None
+    return Change(
+        key=str(body.get("id") or ""),
+        kind=_KINDS.get(kind, ""),
+        when=when,
+        effects=tuple((*_pair(variation, location), delta) for variation, location, delta in effects),
+        recount=_pair(*recount) if recount else None,
+        count_id=str(count.get("id") or "") if isinstance(count, Mapping) else "",
+        links_count=(str(adjustment["physical_count_id"])
+                     if isinstance(adjustment, Mapping) and adjustment.get("physical_count_id") else ""),
+    )
+
+
+def stock_history(changes: Sequence[Mapping | Change], counts: Mapping[tuple[str, str], Decimal],
                   zones: Mapping[str, ZoneInfo], first_day: Mapping[str, date],
                   last_day: Mapping[str, date]) -> tuple[list[dict], set[tuple[str, str]]]:
     """End-of-day IN_STOCK on hand per (variation, location, local date).
@@ -394,27 +505,21 @@ def stock_history(changes: Sequence[Mapping], counts: Mapping[tuple[str, str], D
     ``first_day`` to ``last_day``; a pair is written when it has a current
     count or any change. Returns the rows and the pairs cut off by a count.
     """
+    reduced = [change if isinstance(change, Change) else reduce_change(change) for change in changes]
     # Some inventory systems (Thrive, for one) write a stock correction into
     # Square as an adjustment carrying the difference plus a physical count
     # restating the total, linked by the adjustment's physical_count_id. The
     # adjustment already says what changed, so that count is no cut-off.
-    linked_counts = {
-        str(change["adjustment"]["physical_count_id"])
-        for change in changes
-        if change.get("type") == "ADJUSTMENT" and isinstance(change.get("adjustment"), Mapping)
-        and change["adjustment"].get("physical_count_id")
-    }
+    linked_counts = {change.links_count for change in reduced if change.links_count}
     events: dict[tuple[str, str], list[tuple[datetime, int, Decimal]]] = defaultdict(list)
-    for change in changes:
-        when, effects, recount = _change_events(change)
-        for variation, location, delta in effects:
+    for change in reduced:
+        for variation, location, delta in change.effects:
             if location in first_day:
-                events[(variation, location)].append((when, 0, delta))
-        count = change.get("physical_count") if change.get("type") == "PHYSICAL_COUNT" else None
-        if isinstance(count, Mapping) and str(count.get("id") or "") in linked_counts:
+                events[(variation, location)].append((change.when, 0, delta))
+        if change.count_id and change.count_id in linked_counts:
             continue
-        if recount and recount[1] in first_day:
-            events[recount].append((when, 1, Decimal(0)))
+        if change.recount and change.recount[1] in first_day:
+            events[change.recount].append((change.when, 1, Decimal(0)))
     pairs = {pair for pair in counts if pair[1] in first_day} | set(events)
     rows, cut_off = [], set()
     for variation, location in sorted(pairs, key=lambda pair: (pair[1], pair[0])):
@@ -447,13 +552,94 @@ def _display_name(row: Mapping[str, str]) -> str:
     return f"{row['item_name']} - {variation}"
 
 
-def pull(client: SquareClient, out_dir: Path, *, days: int = 168, now: datetime | None = None) -> dict[str, object]:
+class _Stopped(Exception):
+    """Raised in a slice still reading after another slice has failed."""
+
+
+def time_slices(start: datetime, end: datetime) -> list[tuple[datetime, datetime | None]]:
+    """``SLICE``-long (after, before) ranges from ``start`` to ``end``. Each
+    after the first starts ``SLICE_OVERLAP`` early, so a change or order exactly
+    on a boundary is read whichever way Square treats its bounds; the last
+    range has no end (None)."""
+    slices: list[tuple[datetime, datetime | None]] = []
+    edge = start
+    while True:
+        after = start if edge == start else edge - SLICE_OVERLAP
+        if edge + SLICE >= end:
+            slices.append((after, None))
+            return slices
+        slices.append((after, edge + SLICE))
+        edge += SLICE
+
+
+def _read_slices(label: str, slices: Sequence[tuple[str, str | None]],
+                 fetch: Callable[[str, str | None, Callable[[int], None]], T],
+                 merge: Callable[[T], None], workers: int, report: Progress) -> None:
+    """Run ``fetch(after, before, on_page)`` for every slice on up to ``workers``
+    threads. Results are merged here, in this thread and in slice order, so the
+    outcome is the same for any number of workers. Workers share nothing but a
+    locked page counter used for the progress line."""
+    total = len(slices)
+    lock = threading.Lock()
+    stop = threading.Event()
+    read = 0
+
+    def on_page(count: int) -> None:
+        nonlocal read
+        if stop.is_set():
+            raise _Stopped()
+        with lock:
+            read += count
+
+    def run(after: str, before: str | None) -> T:
+        if stop.is_set():
+            raise _Stopped()
+        return fetch(after, before, on_page)
+
+    def status() -> str:
+        with lock:
+            return f"{read:,} read"
+
+    results: dict[int, T] = {}
+    merged = 0
+    last_report = time.monotonic()
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fina-orders-square")
+    try:
+        pending: dict[Future[T], int] = {
+            pool.submit(run, after, before): index for index, (after, before) in enumerate(slices)}
+        while pending:
+            done, _ = wait(pending, timeout=max(PROGRESS_SECONDS, 0.05), return_when=FIRST_COMPLETED)
+            for future in done:
+                results[pending.pop(future)] = future.result()  # a failed slice ends the pull here
+            while merged in results:
+                merge(results.pop(merged))
+                merged += 1
+            if pending and time.monotonic() - last_report >= PROGRESS_SECONDS:
+                report(f"  {label}: {status()}, {total - len(pending)} of {total} weeks done")
+                last_report = time.monotonic()
+    except BaseException:
+        stop.set()  # slices still reading stop at their next page
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    report(f"  {label}: {status()}, all {total} weeks done")
+
+
+def pull(client: SquareClient, out_dir: Path, *, days: int = 168, now: datetime | None = None,
+         workers: int = DEFAULT_WORKERS, progress: Progress | None = None) -> dict[str, object]:
     """Write locations, catalog, sales, stock CSVs (and starter templates) to out_dir.
 
     Sales cover the last ``days`` complete local days at each location,
-    ending yesterday; today's partial sales are left out.
+    ending yesterday; today's partial sales are left out. Stock changes and
+    orders are read in 7-day slices, ``workers`` at a time. ``progress``, if
+    given, is called with a plain-words line as each phase starts and every
+    ``PROGRESS_SECONDS`` or so during the long ones.
     """
+    if not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"workers must be from 1 to {MAX_WORKERS}")
+    report: Progress = progress or (lambda message: None)
     now = now or datetime.now(timezone.utc)
+    report("Reading locations and the item catalog from Square...")
     locations = client.locations()
     zones = {str(loc["id"]): _zone(str(loc.get("timezone") or "")) for loc in locations}
     location_ids = sorted(zones)
@@ -472,15 +658,42 @@ def pull(client: SquareClient, out_dir: Path, *, days: int = 168, now: datetime 
                 vendor_id = vendor_ids.get(row["variation_id"])
                 if vendor_id and not row["square_vendor_name"]:
                     row["square_vendor_name"] = names.get(vendor_id, "")
+    report(f"  {len(locations)} locations, {len(catalog):,} item variations")
 
-    # Changes first, then counts, so every change walked back is in the count.
-    changes = client.inventory_changes(location_ids, _rfc3339(now - timedelta(days=days + 3))) if catalog else []
+    # Changes first, then counts, so every change walked back is in the count:
+    # every slice of changes has finished before the counts are read, and the
+    # last slice is open-ended so a change made during the pull is read too.
+    changes: list[Change] = []
+    if catalog:
+        change_slices = [(_rfc3339(after), _rfc3339(before) if before else None)
+                         for after, before in time_slices(_whole_second(now - timedelta(days=days + 3)), now)]
+        report(f"Reading stock changes for the last {days + 3} days ({len(change_slices)} weeks, "
+               f"{min(workers, len(change_slices))} at a time). Square sends these 100 at a time, "
+               "so a busy shop's pull can take a long while...")
+        seen_changes: set[str] = set()
+
+        def merge_changes(found: list[Change]) -> None:
+            for change in found:
+                if change.key and change.key in seen_changes:
+                    continue  # read in two neighbouring slices
+                seen_changes.add(change.key)
+                changes.append(change)
+
+        _read_slices("stock changes", change_slices,
+                     lambda after, before, on_page: client.inventory_changes(location_ids, after, before, on_page),
+                     merge_changes, workers, report)
+        # The weeks take minutes to read while the shop keeps selling. One more
+        # short read from the pull's start, right before the counts, picks up
+        # what changed meanwhile, so the counts and the changes agree.
+        merge_changes(client.inventory_changes(location_ids, _rfc3339(_whole_second(now) - SLICE_OVERLAP)))
+        report("Reading current stock counts...")
     counts = client.inventory_counts([row["variation_id"] for row in catalog], location_ids) if catalog else {}
     stores = [location for location in location_ids if roles.get(location) not in ("warehouse", "ignore")]
     # One extra day before the sales window: the first day's exposure needs the close before it.
     history, cut_off = stock_history(
         changes, counts, zones, {loc: today[loc] - timedelta(days=days + 1) for loc in stores},
         {loc: today[loc] - timedelta(days=1) for loc in stores})
+    del changes
     if cut_off:
         notes.append(f"{len(cut_off)} item-store pairs had a Square physical count in the window; "
                      "their stock history starts at the latest count")
@@ -488,9 +701,26 @@ def pull(client: SquareClient, out_dir: Path, *, days: int = 168, now: datetime 
     def keep(location: str, day: date) -> bool:
         return today[location] - timedelta(days=days) <= day < today[location]
 
-    orders = client.completed_orders(location_ids, _rfc3339(now - timedelta(days=days + 2)), _rfc3339(now))
-    sales = daily_sales(orders, zones, keep)
+    order_slices = [(_rfc3339(after), _rfc3339(before or now))
+                    for after, before in time_slices(_whole_second(now - timedelta(days=days + 2)), now)]
+    report(f"Reading completed orders for the last {days + 2} days ({len(order_slices)} weeks, "
+           f"{min(workers, len(order_slices))} at a time)...")
+    totals: dict[tuple[date, str, str], Decimal] = defaultdict(Decimal)
+    seen_orders: set[str] = set()
 
+    def merge_orders(found: list[tuple[str, OrderSales | None]]) -> None:
+        for order_id, sale in found:
+            if order_id in seen_orders:
+                continue  # read in two neighbouring slices, or for two location groups
+            seen_orders.add(order_id)
+            add_sales(totals, sale, keep)
+
+    _read_slices("orders", order_slices,
+                 lambda after, before, on_page: client.order_sales(location_ids, after, before, zones, on_page),
+                 merge_orders, workers, report)
+    sales = sales_rows(totals)
+
+    report(f"Writing files to {out_dir}...")
     out_dir.mkdir(parents=True, exist_ok=True)
     data.write_csv(out_dir / "locations.csv", data.LOCATIONS_FIELDS, [
         {"location_id": loc["id"], "name": loc.get("name", ""), "timezone": loc.get("timezone", ""),
@@ -516,5 +746,5 @@ def pull(client: SquareClient, out_dir: Path, *, days: int = 168, now: datetime 
         data.write_csv(out_dir / "vendors.csv", data.VENDORS_FIELDS, [{"vendor": name} for name in vendors])
         written.append("vendors.csv")
     return {"written": written, "locations": len(locations), "variations": len(catalog),
-            "orders": len(orders), "sales_rows": len(sales), "stock_rows": len(counts),
+            "orders": len(seen_orders), "sales_rows": len(sales), "stock_rows": len(counts),
             "stock_history_rows": len(history), "notes": notes}

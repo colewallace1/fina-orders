@@ -71,24 +71,66 @@ def test_requests_are_read_only_and_carry_version_and_token(fake_square, tmp_pat
         assert request["path"] in {"/v2/locations", "/v2/catalog/search", "/v2/vendors/bulk-retrieve",
                                    "/v2/inventory/counts/batch-retrieve", "/v2/orders/search",
                                    "/v2/inventory/changes/batch-retrieve"}
-    changes = next(r["body"] for r in fake_square.requests if r["path"] == "/v2/inventory/changes/batch-retrieve")
-    assert changes["types"] == ["PHYSICAL_COUNT", "ADJUSTMENT"]
-    assert changes["location_ids"] == ["L1", "L2"] and changes["updated_after"] == "2026-05-25T12:00:00Z"
-    # Changes are read before counts, so every change walked back is inside the count.
+    # Changes are read in weekly slices, several at once, so look at all of them.
+    slices = [r["body"] for r in fake_square.requests
+              if r["path"] == "/v2/inventory/changes/batch-retrieve" and "cursor" not in r["body"]]
+    for changes in slices:
+        assert changes["types"] == ["PHYSICAL_COUNT", "ADJUSTMENT"]
+        assert changes["location_ids"] == ["L1", "L2"]
+    assert min(changes["updated_after"] for changes in slices) == "2026-05-25T12:00:00Z"
+    # The latest slice is open-ended, like a single read, so changes made during the pull are read.
+    open_ended = [changes for changes in slices if "updated_before" not in changes]
+    weekly = [changes for changes in slices if "updated_before" in changes]
+    assert len(open_ended) == 2
+    assert open_ended[0]["updated_after"] > max(changes["updated_after"] for changes in weekly)
+    # Then one catch-up read from the pull's own start, the last thing before the counts.
+    assert open_ended[1]["updated_after"] == "2026-11-12T11:59:59Z" and slices[-1] is open_ended[1]
+    # Changes are read before counts, so every change walked back is inside the count:
+    # every slice of changes, every page, finishes before the counts are read.
     paths = [r["path"] for r in fake_square.requests]
-    assert paths.index("/v2/inventory/changes/batch-retrieve") < paths.index("/v2/inventory/counts/batch-retrieve")
+    last_change = max(i for i, path in enumerate(paths) if path == "/v2/inventory/changes/batch-retrieve")
+    assert last_change < paths.index("/v2/inventory/counts/batch-retrieve")
     search = next(r["body"] for r in fake_square.requests if r["path"] == "/v2/orders/search")
     assert search["query"]["filter"]["state_filter"] == {"states": ["COMPLETED"]}
     assert set(search["query"]["filter"]["date_time_filter"]) == {"closed_at"}
     assert search["location_ids"] == ["L1", "L2"]
 
 
+def test_a_change_made_while_pulling_is_caught_up_before_the_counts(fake_square, tmp_path):
+    # A sale lands five minutes into the pull. The counts, read last, already
+    # reflect it, so the changes must too or every earlier day is one short.
+    late = {"type": "ADJUSTMENT", "adjustment": {
+        "id": "late", "catalog_object_id": "V1", "location_id": "L1", "from_state": "IN_STOCK",
+        "to_state": "SOLD", "quantity": "1", "occurred_at": "2026-11-12T12:05:00Z"}}
+    pull(fake_square, tmp_path / "without")
+    fake_square.changes = fake_square.changes + ([late],)
+    pull(fake_square, tmp_path / "seen_by_a_week")
+    # Now Square serves it only to a read that starts at the pull's start: the catch-up.
+    serve = fake_square.handle
+
+    def only_the_catch_up(method, path, headers, body):
+        status, reply = serve(method, path, headers, body)
+        if path == "/v2/inventory/changes/batch-retrieve" and body["updated_after"] != "2026-11-12T11:59:59Z":
+            reply = {**reply, "changes": [c for c in reply["changes"] if c is not late]}
+        return status, reply
+
+    fake_square.handle = only_the_catch_up
+    pull(fake_square, tmp_path / "caught_up")
+    caught_up = (tmp_path / "caught_up" / "stock_history.csv").read_bytes()
+    assert caught_up == (tmp_path / "seen_by_a_week" / "stock_history.csv").read_bytes()
+    assert caught_up != (tmp_path / "without" / "stock_history.csv").read_bytes()
+
+
 def test_429_is_retried(fake_square, tmp_path):
+    pull(fake_square, tmp_path / "clean")
+    clean = sum(r["path"] == "/v2/orders/search" for r in fake_square.requests)
+    fake_square.requests.clear()
     fake_square.fail_orders_with_429 = 2
     summary, sleeps = pull(fake_square, tmp_path)
     assert summary["sales_rows"] == 4
     assert len(sleeps) == 2
-    assert sum(r["path"] == "/v2/orders/search" for r in fake_square.requests) == 4
+    # Orders are read in weekly slices: exactly two more requests than a clean pull.
+    assert sum(r["path"] == "/v2/orders/search" for r in fake_square.requests) == clean + 2
 
 
 def test_error_after_retries_does_not_leak_the_token(fake_square, tmp_path):
@@ -267,3 +309,161 @@ def test_a_move_between_locations_is_read_at_each_end():
     got = {(r["location_id"], r["date"]): r["on_hand"] for r in rows}
     assert got == {("WH", "2026-11-04"): "10", ("WH", "2026-11-05"): "6",
                    ("L1", "2026-11-04"): "1", ("L1", "2026-11-05"): "5"}
+
+
+# ------------------------------------------------- slices, workers, progress
+
+
+def _stamp(moment):
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _busy_shop(fake):
+    """Changes and orders spread over the whole window, a few on slice edges."""
+    from datetime import timedelta
+    changes, orders = [], []
+    for n in range(0, 172, 2):
+        when = NOW - timedelta(days=n, hours=n % 5)
+        changes.append({"type": "ADJUSTMENT", "adjustment": {
+            "id": f"s{n}", "catalog_object_id": "V1", "location_id": "L1", "from_state": "IN_STOCK",
+            "to_state": "SOLD", "quantity": "1", "occurred_at": _stamp(when)}})
+        changes.append({"type": "ADJUSTMENT", "adjustment": {
+            "id": f"r{n}", "catalog_object_id": "V2", "location_id": "L2", "from_state": "NONE",
+            "to_state": "IN_STOCK", "quantity": str(n % 3 + 1), "occurred_at": _stamp(when - timedelta(hours=1))}})
+        orders.append({"id": f"b{n}", "location_id": "L1" if n % 4 else "L2", "state": "COMPLETED",
+                       "closed_at": _stamp(when), "line_items": [
+                           {"catalog_object_id": "V1", "quantity": "1"},
+                           {"catalog_object_id": "V2", "quantity": str(n % 4 + 1)}]})
+    for week in range(1, 25):  # exactly on each slice edge, and a second before it
+        changes_edge = NOW - timedelta(days=171) + timedelta(days=7 * week)
+        orders_edge = NOW - timedelta(days=170) + timedelta(days=7 * week)
+        for tag, shift in (("e", 0), ("f", 1)):
+            changes.append({"type": "ADJUSTMENT", "adjustment": {
+                "id": f"{tag}{week}", "catalog_object_id": "V1", "location_id": "L1", "from_state": "NONE",
+                "to_state": "IN_STOCK", "quantity": "2",
+                "occurred_at": _stamp(changes_edge - timedelta(seconds=shift))}})
+            orders.append({"id": f"{tag}{week}", "location_id": "L1", "state": "COMPLETED",
+                           "closed_at": _stamp(orders_edge - timedelta(seconds=shift)),
+                           "line_items": [{"catalog_object_id": "V1", "quantity": "1"}]})
+    fake.changes = [changes[::2], changes[1::2]]
+    fake.orders = orders
+
+
+@pytest.mark.parametrize("bounds", [(False, False), (True, True), (True, False), (False, True)])
+def test_csvs_are_the_same_for_any_number_of_workers(fake_square, tmp_path, bounds):
+    from datetime import timedelta
+    _busy_shop(fake_square)
+    fake_square.bounds = bounds
+    one, _ = pull(fake_square, tmp_path / "one", workers=1)
+    six, _ = pull(fake_square, tmp_path / "six", workers=6)
+    assert one == six
+    names = sorted(path.name for path in (tmp_path / "one").iterdir())
+    assert names == sorted(path.name for path in (tmp_path / "six").iterdir())
+    for name in names:
+        assert (tmp_path / "one" / name).read_bytes() == (tmp_path / "six" / name).read_bytes(), name
+    # The data really spans many slices, and every order was counted once.
+    assert len({row["date"] for row in read(tmp_path / "one" / "sales.csv")}) > 50
+    # Orders exactly on the window's outer ends depend on Square's bounds, as before slicing.
+    start, inside = _stamp(NOW - timedelta(days=170)), _stamp(NOW)
+    strictly_inside = sum(start < order["closed_at"] < inside for order in fake_square.orders)
+    assert strictly_inside <= one["orders"] <= strictly_inside + 2
+    slices = {r["body"]["updated_after"] for r in fake_square.requests
+              if r["path"] == "/v2/inventory/changes/batch-retrieve"}
+    assert len(slices) == 25 + 1  # 25 weeks, then the catch-up from the pull's start
+
+
+@pytest.mark.parametrize("bounds", [(False, False), (True, True), (True, False), (False, True)])
+def test_a_change_and_an_order_on_a_slice_edge_count_once(fake_square, tmp_path, bounds):
+    # Square does not say whether its time bounds are inclusive; whichever they
+    # are, something exactly on a slice edge (or a second before it, where the
+    # slices overlap) must be read and counted exactly once.
+    fake_square.bounds = bounds
+    first, second = fake_square.changes
+    # Changes start 2026-05-25T12:00Z; the 25th weekly slice starts on 2026-11-09T12:00Z.
+    first.append({"type": "ADJUSTMENT", "adjustment": {
+        "id": "edge", "catalog_object_id": "V1", "location_id": "L1", "from_state": "NONE",
+        "to_state": "IN_STOCK", "quantity": "10", "occurred_at": "2026-11-09T12:00:00Z"}})
+    second.append({"type": "ADJUSTMENT", "adjustment": {
+        "id": "edge-1s", "catalog_object_id": "V1", "location_id": "L1", "from_state": "NONE",
+        "to_state": "IN_STOCK", "quantity": "1", "occurred_at": "2026-11-09T11:59:59Z"}})
+    # Orders start 2026-05-26T12:00Z; the 25th weekly slice starts on 2026-11-10T12:00Z.
+    fake_square.orders += [
+        {"id": "edge", "location_id": "L1", "state": "COMPLETED", "closed_at": "2026-11-10T12:00:00Z",
+         "line_items": [{"catalog_object_id": "V2", "quantity": "3"}]},
+        {"id": "edge-1s", "location_id": "L1", "state": "COMPLETED", "closed_at": "2026-11-10T11:59:59Z",
+         "line_items": [{"catalog_object_id": "V2", "quantity": "4"}]},
+    ]
+    summary, _ = pull(fake_square, tmp_path)
+    mission = history_of(tmp_path, "V1", "L1")
+    # Both receipts landed on Nov 9 (local): without them Nov 8 would close at 12, as it does today.
+    assert (mission["2026-11-08"], mission["2026-11-09"]) == ("1", "10")
+    sales = {(r["date"], r["location_id"], r["variation_id"]): r["units"] for r in read(tmp_path / "sales.csv")}
+    assert sales[("2026-11-10", "L1", "V2")] == "7"
+    assert summary["orders"] == 6
+
+
+def test_progress_reports_every_phase_without_the_token(fake_square, tmp_path, monkeypatch):
+    monkeypatch.setattr(square, "PROGRESS_SECONDS", 0.0)
+    messages = []
+    pull(fake_square, tmp_path, workers=1, progress=messages.append)
+    text = "\n".join(messages)
+    for phase in ("locations and the item catalog", "stock changes for the last 171 days (25 weeks",
+                  "current stock counts", "completed orders for the last 170 days (25 weeks",
+                  "Writing files"):
+        assert phase in text, phase
+    assert any(m.startswith("  stock changes: ") and "of 25 weeks done" in m for m in messages)
+    assert any(m.startswith("  orders: ") and "of 25 weeks done" in m for m in messages)
+    assert "  stock changes: 5 read, all 25 weeks done" in messages
+    assert TOKEN not in text and "Bearer" not in text and "Authorization" not in text
+
+
+def test_pull_refuses_a_worker_count_out_of_range(fake_square, tmp_path):
+    for workers in (0, 17):
+        with pytest.raises(ValueError):
+            pull(fake_square, tmp_path, workers=workers)
+    assert fake_square.requests == []
+
+
+def test_a_failed_slice_stops_the_pull(fake_square, tmp_path):
+    fake_square.refuse["/v2/orders/search"] = 403
+    with pytest.raises(square.SquareError):
+        pull(fake_square, tmp_path, workers=2)
+    # The first refusal ends it: the remaining weeks are not read.
+    assert sum(r["path"] == "/v2/orders/search" for r in fake_square.requests) < 25
+
+
+def _client_with(replies):
+    """A client whose transport plays back (status, headers) replies, then succeeds."""
+    calls, sleeps = [], []
+
+    def transport(method, url, headers, body, timeout):
+        calls.append(url)
+        if len(calls) <= len(replies):
+            status, reply_headers = replies[len(calls) - 1]
+            return status, reply_headers, b'{"errors": [{"code": "X", "detail": "no"}]}'
+        return 200, {}, b'{"locations": []}'
+
+    client = square.SquareClient(TOKEN, base_url="http://fake", transport=transport, sleep=sleeps.append)
+    return client, calls, sleeps
+
+
+def test_a_429_is_retried_up_to_eight_tries_with_backoff_capped_at_30_seconds():
+    client, calls, sleeps = _client_with([(429, {})] * 7)
+    assert client.request("GET", "/v2/locations") == {"locations": []}
+    assert len(calls) == 8 and sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+
+    client, calls, sleeps = _client_with([(429, {})] * 8)
+    with pytest.raises(square.SquareError) as caught:
+        client.request("GET", "/v2/locations")
+    assert "429" in str(caught.value) and TOKEN not in str(caught.value)
+    assert len(calls) == 8 and len(sleeps) == 7
+
+
+def test_retry_after_is_honoured_and_other_4xx_fail_at_once():
+    client, calls, sleeps = _client_with([(429, {"Retry-After": "45"}), (503, {})])
+    client.request("GET", "/v2/locations")
+    assert sleeps == [45.0, 2.0]
+    client, calls, sleeps = _client_with([(400, {})])
+    with pytest.raises(square.SquareError):
+        client.request("GET", "/v2/locations")
+    assert len(calls) == 1 and sleeps == []

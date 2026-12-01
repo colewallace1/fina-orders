@@ -16,6 +16,14 @@ First public version.
   (`MERCHANT_PROFILE_READ`, `ITEMS_READ`, `INVENTORY_READ`, `ORDERS_READ`);
   the setup guide lists what each one is for, and recommends `VENDOR_READ`
   so vendor names are filled in.
+- `pull` prints progress to stderr as it goes (each phase, then a running
+  count during the long ones), reads stock changes and orders a week at a
+  time, several weeks at once (`--workers`, default 6, 1 to 16), keeps only
+  what the CSVs need from each page instead of every raw Square object, and
+  retries a rate limit or brief outage up to 8 times (waits capped at 30
+  seconds). Square serves stock changes 100 at a time, so a busy shop's pull
+  was slow and silent. A last short read just before the counts picks up stock
+  changes made while the pull ran.
 - Location roles: `store`, `warehouse`, `ignore`.
 - Forecast and sizing shared byte-for-byte with fina's planner (fina commit
   2112205a).

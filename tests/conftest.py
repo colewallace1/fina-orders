@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -76,14 +77,53 @@ def default_changes():
     ]
 
 
+PAGE_SIZE = 2  # small, so a few changes or orders already take more than one page
+
+
+def _time(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
 class FakeSquare:
+    """Serves the Square reads `pull` makes.
+
+    Stock changes are filtered by `updated_after`/`updated_before` (on the
+    change's `updated_at`, else `created_at`, else `occurred_at`) and orders by
+    the `closed_at` `start_at`/`end_at` window and `location_ids`; the matches
+    are then served PAGE_SIZE at a time with cursors (`chg-2`, `ord-2`, ...).
+
+    Square does not document whether those time bounds are inclusive, so
+    `bounds` sets it: (start is inclusive, end is inclusive). The default,
+    both exclusive, is the case where a gap between slices would lose
+    something; tests on slice boundaries try every combination.
+    """
+
     def __init__(self) -> None:
+        self.lock = threading.Lock()  # the HTTP server answers several requests at once
+        self.bounds = (False, False)
         self.requests: list[dict] = []
         self.fail_orders_with_429 = 0
         self.vendor_status = 200
         self.refuse: dict[str, int] = {}  # path -> HTTP status, as if the token may not read it
         self.orders = default_orders()
-        self.changes = default_changes()
+        self.changes = default_changes()  # pages, as served before any filtering
+
+    def _within(self, stamp: str, start: str | None, end: str | None) -> bool:
+        moment = _time(stamp)
+        start_inclusive, end_inclusive = self.bounds
+        if start is not None and not (moment >= _time(start) if start_inclusive else moment > _time(start)):
+            return False
+        if end is not None and not (moment <= _time(end) if end_inclusive else moment < _time(end)):
+            return False
+        return True
+
+    @staticmethod
+    def _page(found: list, cursor: str | None, key: str, prefix: str) -> dict:
+        page = int(cursor.rsplit("-", 1)[1]) if cursor else 1
+        reply = {key: found[(page - 1) * PAGE_SIZE:page * PAGE_SIZE]}
+        if len(found) > page * PAGE_SIZE:
+            reply["cursor"] = f"{prefix}-{page + 1}"
+        return reply
 
     def handle(self, method: str, path: str, headers: dict, body: dict | None):
         self.requests.append({"method": method, "path": path, "headers": headers, "body": body})
@@ -118,15 +158,22 @@ class FakeSquare:
                  "quantity": "4", "calculated_at": "2026-11-11T18:00:00Z"},
                 {"catalog_object_id": "V2", "location_id": "L1", "state": "WASTE", "quantity": "3"}]}
         if path == "/v2/inventory/changes/batch-retrieve":
-            first, second = self.changes
-            return 200, ({"changes": first, "cursor": "chg-2"} if cursor is None else {"changes": second})
+            def stamp(change):
+                inner = next(v for k, v in change.items() if k != "type")
+                return inner.get("updated_at") or inner.get("created_at") or inner["occurred_at"]
+            found = [change for page in self.changes for change in page
+                     if self._within(stamp(change), body.get("updated_after"), body.get("updated_before"))]
+            return 200, self._page(found, cursor, "changes", "chg")
         if path == "/v2/orders/search":
-            if self.fail_orders_with_429 > 0:
-                self.fail_orders_with_429 -= 1
+            with self.lock:
+                refuse = self.fail_orders_with_429 > 0
+                self.fail_orders_with_429 -= refuse
+            if refuse:
                 return 429, {"errors": [{"code": "RATE_LIMITED", "detail": "slow down"}]}
-            if cursor is None:
-                return 200, {"orders": self.orders[:2], "cursor": "ord-2"}
-            return 200, {"orders": self.orders[2:]}
+            window = body["query"]["filter"]["date_time_filter"]["closed_at"]
+            found = [order for order in self.orders if order["location_id"] in body["location_ids"]
+                     and self._within(order["closed_at"], window.get("start_at"), window.get("end_at"))]
+            return 200, self._page(found, cursor, "orders", "ord")
         return 404, {"errors": [{"code": "NOT_FOUND", "detail": path}]}
 
 
@@ -153,7 +200,13 @@ def fake_square():
         def log_message(self, *args):
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class Server(ThreadingHTTPServer):
+        # pull reads several slices at once; the default backlog of 5 makes
+        # macOS reset connections, which the client would retry (and sleep for).
+        request_queue_size = 64
+        daemon_threads = True
+
+    server = Server(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     fake.base_url = f"http://127.0.0.1:{server.server_address[1]}"
