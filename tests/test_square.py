@@ -143,9 +143,11 @@ def test_error_after_retries_does_not_leak_the_token(fake_square, tmp_path):
 
 def test_token_never_written_to_disk(fake_square, tmp_path):
     pull(fake_square, tmp_path)
-    files = list(tmp_path.rglob("*"))
-    assert {f.name for f in files} == {"locations.csv", "catalog.csv", "sales.csv", "stock.csv",
-                                       "stock_history.csv", "items.csv", "vendors.csv"}
+    files = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert {f.relative_to(tmp_path).as_posix() for f in files} == {
+        "locations.csv", "catalog.csv", "sales.csv", "stock.csv", "stock_history.csv", "items.csv",
+        "vendors.csv", "pull_cache/stock_changes.jsonl", "pull_cache/state.json"}
+    assert {path.name for path in tmp_path.iterdir() if path.is_dir()} == {"pull_cache"}
     for path in files:
         assert TOKEN not in path.read_text()
 
@@ -357,8 +359,11 @@ def test_csvs_are_the_same_for_any_number_of_workers(fake_square, tmp_path, boun
     one, _ = pull(fake_square, tmp_path / "one", workers=1)
     six, _ = pull(fake_square, tmp_path / "six", workers=6)
     assert one == six
-    names = sorted(path.name for path in (tmp_path / "one").iterdir())
-    assert names == sorted(path.name for path in (tmp_path / "six").iterdir())
+    names = sorted(path.relative_to(tmp_path / "one").as_posix()
+                   for path in (tmp_path / "one").rglob("*") if path.is_file())
+    assert names == sorted(path.relative_to(tmp_path / "six").as_posix()
+                           for path in (tmp_path / "six").rglob("*") if path.is_file())
+    assert "pull_cache/stock_changes.jsonl" in names  # the cache too, so a later pull matches
     for name in names:
         assert (tmp_path / "one" / name).read_bytes() == (tmp_path / "six" / name).read_bytes(), name
     # The data really spans many slices, and every order was counted once.

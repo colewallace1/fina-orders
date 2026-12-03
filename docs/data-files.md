@@ -22,6 +22,28 @@ any time to refresh sales and stock without losing your edits. Run it while the
 stores are closed: the plan starts from yesterday's sales, and sales rung up
 during the pull can leave stock history slightly off.
 
+### pull_cache: what the next pull builds on
+
+`pull` also writes a `pull_cache` folder next to the CSVs, so the next pull
+into the same folder can read only what is new:
+
+| File | What it holds |
+| --- | --- |
+| `pull_cache/stock_changes.jsonl` | Every Square stock change the last pull used (sales, deliveries, counts), cut down to item, location, quantity and times. One per line. |
+| `pull_cache/state.json` | When the last pull ran, its `--days`, the location ids and time zones, and how far back the saved changes reach. |
+
+A repeat pull also reuses `sales.csv`: it keeps the days before the orders it
+re-reads and replaces the rest. It re-reads the 3 days of stock changes and
+the 7 days of orders before the last pull; anything Square records later than
+that for older days is picked up by the next `pull --full`.
+
+`pull_cache` is your store's data, like the CSVs: it stays on your computer,
+and `.gitignore` keeps it out of git along with the rest of `data/`. It never
+holds your Square token. Deleting it is safe: the next pull reads everything
+from Square again and writes it afresh. Don't edit it; if you edit or delete
+`sales.csv`, run `pull --full` (a missing `sales.csv` makes the next pull a full
+one on its own).
+
 ## Files you fill in
 
 ### items.csv: what you carry and who you buy it from

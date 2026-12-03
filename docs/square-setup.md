@@ -97,13 +97,39 @@ fina-orders pull --out data/
 ```
 
 How long it takes depends on how many items and sales you have. Square sends
-stock changes (every sale, delivery and count) only 100 at a time, and `pull`
-reads the whole history each time, so for a busy shop it can take a long
-while: a shop with about 2,000 stock changes a day needs roughly 4,000
-requests to Square for 24 weeks of history. `pull` prints what it is doing as
-it goes, with a running count about every 10 seconds, so you can tell it is
-still working. `--days` changes how much history it reads (168, the default,
-is what the forecast uses). Run it while the stores are closed.
+stock changes (every sale, delivery and count) only 100 at a time, so the
+first pull for a busy shop can take a long while: a shop with about 2,000
+stock changes a day needs roughly 4,000 requests to Square for 24 weeks of
+history. `pull` prints what it is doing as it goes, with a running count about
+every 10 seconds, so you can tell it is still working. `--days` changes how
+much history it reads (168, the default, is what the forecast uses). Run it
+while the stores are closed.
+
+**Repeat pulls read only what is new.** `pull` keeps what it read in a
+`pull_cache` folder inside `--out` (see [data files](data-files.md#pull_cache-what-the-next-pull-builds-on)).
+The next pull into the same folder reads only the stock changes Square
+recorded since 3 days before the last pull, and the orders closed since 7 days
+before it, adds them to what it kept, and writes the same files a full read
+would. Before the long reads it prints which kind of pull it is doing, for
+example `Reading what changed since your last pull (2026-11-30). Use --full
+to read everything again.`
+
+It reads everything again on its own, and says why, when:
+
+- the folder has no `pull_cache` from an earlier pull, or it can't be read;
+- `sales.csv` is missing from the folder;
+- your Square locations, or a location's time zone, changed;
+- this pull needs older history than the last one read (for example, you
+  raised `--days`);
+- the last pull was more than 28 days ago, or its time is later than now.
+
+`fina-orders pull --out data/ --full` reads everything again whenever you
+want. One limit: a repeat pull only re-reads the 3 days of stock changes and
+the 7 days of orders before the last pull. Square files a stock change under
+the time it was recorded, so a change recorded late is still read; but if
+Square records something later than that for an older day (an offline sale
+that only reaches Square more than a week after it closed, say), the repeat
+pull does not see it. The next `--full` pull picks it up.
 
 To go faster, `pull` reads several weeks of stock changes and orders at once:
 six by default. `--workers` sets how many, from 1 (one week at a time) to 16.
@@ -126,8 +152,8 @@ For developers checking what the tool does. All are reads.
 | `GET /v2/locations` | `MERCHANT_PROFILE_READ` | locations and time zones |
 | `POST /v2/catalog/search` | `ITEMS_READ` | items, variations and categories |
 | `POST /v2/inventory/counts/batch-retrieve` | `INVENTORY_READ` | current stock |
-| `POST /v2/inventory/changes/batch-retrieve` | `INVENTORY_READ` | adjustments and physical counts, for stock history |
-| `POST /v2/orders/search` | `ORDERS_READ` | completed orders in the last `--days` days |
+| `POST /v2/inventory/changes/batch-retrieve` | `INVENTORY_READ` | adjustments and physical counts, for stock history (on a repeat pull, those recorded since 3 days before the last pull) |
+| `POST /v2/orders/search` | `ORDERS_READ` | completed orders in the last `--days` days (on a repeat pull, those closed since 7 days before the last pull) |
 | `POST /v2/vendors/bulk-retrieve` | `VENDOR_READ` (recommended; `pull` continues without it) | vendor names |
 
 ## Troubleshooting
@@ -139,4 +165,5 @@ For developers checking what the tool does. All are reads.
 | `403` / "it needs Square's ... permission" | An OAuth token is missing the permission the message names. Approve the app again with [all five permissions](#what-it-needs-access-to). |
 | `429` | Square is rate limiting; `pull` waits and retries, up to 8 tries per request. If it still fails, wait a minute and run it again with a lower `--workers` (see [Pull](#pull)). |
 | "vendor names not read" | The token lacks `VENDOR_READ`. Add that permission and pull again, or fill the vendor column in `items.csv` yourself. |
+| Numbers look off after a repeat pull | Run `fina-orders pull --out data/ --full` to read everything again (see [Pull](#pull) for what a repeat pull can miss). |
 | "N item-store pairs had a Square physical count" | Stock history for those items starts at that count. See [known limits](how-it-works.md#known-limits). |

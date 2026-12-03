@@ -121,7 +121,7 @@ def test_pull_writes_files_and_keeps_existing_items(fake_square, tmp_path, monke
         assert (out / name).exists(), name
     assert [r["units"] for r in read(out / "sales.csv")] == ["3"]
     assert TOKEN not in printed.out + printed.err
-    assert all(TOKEN not in path.read_text() for path in out.iterdir())
+    assert all(TOKEN not in path.read_text() for path in out.rglob("*") if path.is_file())
 
 
 def test_pull_prints_progress_to_stderr_and_the_summary_to_stdout(fake_square, tmp_path, monkeypatch, capsys):

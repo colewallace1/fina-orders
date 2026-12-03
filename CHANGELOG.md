@@ -24,6 +24,16 @@ First public version.
   seconds). Square serves stock changes 100 at a time, so a busy shop's pull
   was slow and silent. A last short read just before the counts picks up stock
   changes made while the pull ran.
+- Repeat pulls read only what is new. `pull` keeps what it read in
+  `pull_cache/` inside the output folder; the next pull re-reads stock changes
+  recorded since 3 days before the last pull and orders closed since 7 days
+  before it, merges them with what it kept and `sales.csv`, and writes the
+  same CSVs a full read would. It says at the start which kind of pull it is
+  doing, and reads everything again (saying why) when there is no usable
+  cache, `sales.csv` is missing, the locations or their time zones changed,
+  the window reaches further back than last time, or the last pull was more
+  than 28 days ago. `pull --full` reads everything on request. The summary
+  now says how many orders were read, and on a repeat pull since when.
 - Location roles: `store`, `warehouse`, `ignore`.
 - Forecast and sizing shared byte-for-byte with fina's planner (fina commit
   2112205a).

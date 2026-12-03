@@ -57,6 +57,9 @@ def _parser() -> argparse.ArgumentParser:
                       help=f"weeks of stock changes and orders to read from Square at once, 1 to "
                            f"{square.MAX_WORKERS} (default: {square.DEFAULT_WORKERS}); lower it if "
                            "Square reports rate limiting")
+    pull.add_argument("--full", action="store_true",
+                      help="read all of the history from Square again, instead of only what changed "
+                           "since the last pull into --out")
     plan = commands.add_parser("plan", help="size purchase orders from the CSVs in --data")
     plan.add_argument("--data", type=Path, default=Path("data"), help="folder with the CSVs (default: data)")
     plan.add_argument("--as-of", type=date.fromisoformat, default=None,
@@ -88,10 +91,12 @@ def run_pull(args: argparse.Namespace) -> int:
         print("Set SQUARE_ACCESS_TOKEN to a read-only Square access token first.", file=sys.stderr)
         return 2
     client = square.SquareClient(token, base_url=os.environ.get("SQUARE_BASE_URL") or None)
-    summary = square.pull(client, args.out, days=args.days, workers=args.workers, progress=_progress)
+    summary = square.pull(client, args.out, days=args.days, workers=args.workers, progress=_progress,
+                          full=args.full)
+    since = f" (closed since {summary['orders_since']})" if summary["orders_since"] else ""
     print(f"Wrote {', '.join(summary['written'])} to {args.out}")
     print(f"  {summary['locations']} locations, {summary['variations']} variations, "
-          f"{summary['orders']} completed orders -> {summary['sales_rows']} daily sales rows, "
+          f"{summary['orders']} completed orders read{since}, {summary['sales_rows']} daily sales rows, "
           f"{summary['stock_rows']} stock counts, {summary['stock_history_rows']} daily stock readings")
     for note in summary["notes"]:
         print(f"  note: {note}")
